@@ -71,6 +71,8 @@ module Mesh2D
     real(8), allocatable :: S_inv_2D(:,:)  ! (n_sub^2, n_sub^2)
     real(8), allocatable :: H_quad(:,:)    ! (n_sub, n_quad)
     real(8), allocatable :: dH_quad(:,:)   ! (n_sub, n_quad)
+    real(8), allocatable :: H_quad_T(:,:)  ! (n_quad, n_sub) = transpose(H_quad)
+    real(8), allocatable :: dH_quad_T(:,:) ! (n_quad, n_sub) = transpose(dH_quad)
     real(8), allocatable :: H_bound_L(:)   ! (n_sub)
     real(8), allocatable :: H_bound_R(:)   ! (n_sub)
     real(8), allocatable :: xq(:)          ! (n_quad)
@@ -302,6 +304,8 @@ contains
     allocate(mesh%S_inv_2D(n1D_sub * n1D_sub, n1D_sub * n1D_sub))
     allocate(mesh%H_quad(n1D_sub, num_quad))
     allocate(mesh%dH_quad(n1D_sub, num_quad))
+    allocate(mesh%H_quad_T(num_quad, n1D_sub))
+    allocate(mesh%dH_quad_T(num_quad, n1D_sub))
     allocate(H_weighted(n1D_sub, num_quad))
     allocate(mesh%H_bound_L(n1D_sub))
     allocate(mesh%H_bound_R(n1D_sub))
@@ -344,8 +348,11 @@ contains
       end do
     end do
 
+    mesh%H_quad_T  = transpose(mesh%H_quad)
+    mesh%dH_quad_T = transpose(mesh%dH_quad)
+
     ! 4. Construct 1D and 2D Mass/Stiffness Matrices (Eq. 22 & Eq. 26)
-    mesh%S_1D = matmul(H_weighted, transpose(mesh%H_quad))
+    mesh%S_1D = matmul(H_weighted, mesh%H_quad_T)
     call kron_square(n1D_sub, mesh%S_1D, mesh%S_1D, S_2D)
     call invert_matrix(n1D_sub * n1D_sub, S_2D, mesh%S_inv_2D)
 
@@ -418,6 +425,8 @@ contains
     if (allocated(mesh%S_inv_2D))  deallocate(mesh%S_inv_2D)
     if (allocated(mesh%H_quad))    deallocate(mesh%H_quad)
     if (allocated(mesh%dH_quad))   deallocate(mesh%dH_quad)
+    if (allocated(mesh%H_quad_T))  deallocate(mesh%H_quad_T)
+    if (allocated(mesh%dH_quad_T)) deallocate(mesh%dH_quad_T)
     if (allocated(mesh%H_bound_L)) deallocate(mesh%H_bound_L)
     if (allocated(mesh%H_bound_R)) deallocate(mesh%H_bound_R)
     if (allocated(mesh%xq))        deallocate(mesh%xq)

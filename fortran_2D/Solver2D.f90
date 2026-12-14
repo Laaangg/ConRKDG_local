@@ -23,6 +23,10 @@ module Solver2D
     real(8), allocatable :: U(:,:)
     real(8), allocatable :: rhs(:,:)
 
+    ! Persistent workspace buffers (allocated once on heap, zero stack risk)
+    real(8), allocatable :: edge_flux_integral(:,:)
+    real(8), allocatable :: U_macro_avg(:)
+
     ! WENO limiter and troubled-cell indicator
     type(WENO_t)         :: we
     character(16)        :: typeWENO        = 'none'
@@ -58,7 +62,7 @@ contains
   ! -------------------------------------------------------------------
   subroutine init_Solver2D(solver, prob, mesh, typeTime, typeNumFlux, typeWENO, CFL, &
                            saveEvery, enableOutput, outputFormat, saveMode, saveFPS, &
-                           frameInterval, saveCurrent)
+                           frameInterval, saveCurrent, typeCFL)
     type(Solver2D_t), intent(inout) :: solver
     type(Prob2D_t),   intent(in)    :: prob
     type(Mesh2D_t),   intent(in)    :: mesh
@@ -71,8 +75,10 @@ contains
     real(8), optional, intent(in)      :: saveFPS
     real(8), optional, intent(in)      :: frameInterval
     logical, optional, intent(in)      :: saveCurrent
+    character(*), optional, intent(in) :: typeCFL
 
     integer :: numSub2, numCells
+    real(8) :: dt_init
 
     solver%typeTime    = trim(typeTime)
     solver%typeNumFlux = trim(typeNumFlux)
@@ -83,12 +89,30 @@ contains
     solver%frameCount  = 0
     solver%nextFrameTime = 0.0_8
 
-    if (CFL <= 0.0_8) then
-      solver%typeCFL = 'Exact'
-      solver%CFL     = 0.5_8
+    ! Validation for CFL range [0.0, 0.5]
+    if (CFL < 0.0_8 .or. CFL > 0.5_8) then
+      write(*,'(A,ES14.6,A)') 'ERROR: CFL number must be between 0.0 and 0.5! (Provided: ', CFL, ')'
+      error stop 'CFL out of valid range [0.0, 0.5]'
+    end if
+    solver%CFL = CFL
+
+    ! Determine CFL formulation ('smooth' vs 'discontinuous')
+    if (present(typeCFL)) then
+      select case (trim(typeCFL))
+      case ('smooth', 'Smooth', 'Exact', 'exact')
+        solver%typeCFL = 'smooth'
+      case ('discontinuous', 'Discontinuous', 'NumCFL', 'numcfl', 'shock')
+        solver%typeCFL = 'discontinuous'
+      case default
+        write(*,'(A,A,A)') 'WARNING: Unknown CFL type "', trim(typeCFL), '". Defaulting to "discontinuous".'
+        solver%typeCFL = 'discontinuous'
+      end select
     else
-      solver%typeCFL = 'NumCFL'
-      solver%CFL     = CFL
+      if (prob%withExact == 1) then
+        solver%typeCFL = 'smooth'
+      else
+        solver%typeCFL = 'discontinuous'
+      end if
     end if
 
     numSub2  = mesh%n_sub * mesh%n_sub
@@ -97,11 +121,15 @@ contains
     allocate(solver%U(numSub2, numCells))
     allocate(solver%rhs(numSub2, numCells))
     allocate(solver%isTroubled(numCells))
+    allocate(solver%edge_flux_integral(numSub2, numCells))
+    allocate(solver%U_macro_avg(numCells))
 
-    solver%U             = 0.0_8
-    solver%rhs           = 0.0_8
-    solver%isTroubled    = 0
-    solver%totalTroubled = 0
+    solver%U                  = 0.0_8
+    solver%rhs                = 0.0_8
+    solver%isTroubled         = 0
+    solver%totalTroubled      = 0
+    solver%edge_flux_integral = 0.0_8
+    solver%U_macro_avg        = 0.0_8
 
     if (trim(typeWENO) /= 'none' .and. trim(typeWENO) /= 'off' .and. len_trim(typeWENO) > 0) then
       solver%isLimiterActive = .true.
@@ -162,6 +190,9 @@ contains
       solver%saveCurrent = .true.
     end if
 
+    ! Precompute equal time step dt and total steps nt
+    call computeTimeStep(solver, prob, mesh, dt_init)
+
     if (solver%enableOutput) then
       call initOutputDirectory(solver, prob, mesh)
     end if
@@ -212,8 +243,9 @@ contains
   end subroutine setIC
 
   ! -------------------------------------------------------------------
-  ! Compute Time Step dt from CFL Condition
-  ! Matches Solver.computeTimeStep (Solver.m, Lines 169-195; Paper Eqs. 51-52)
+  ! Compute Equal Time Step dt and Total Steps nt from CFL Condition
+  ! Divides [0, t_final] into nt equal steps such that dt <= dt_cfl_limit
+  ! Matches DGSolver1D.computeTime & Paper Eqs. 51-52
   ! -------------------------------------------------------------------
   subroutine computeTimeStep(solver, prob, mesh, dt_out)
     type(Solver2D_t), intent(inout) :: solver
@@ -221,29 +253,24 @@ contains
     type(Mesh2D_t),   intent(in)    :: mesh
     real(8),          intent(out)   :: dt_out
 
-    real(8) :: inv_dt, dt_cfl
+    real(8) :: inv_dt, dt_cfl, dt_max
 
     inv_dt = (prob%maxSpeedX / mesh%dx_sub) + (prob%maxSpeedY / mesh%dy_sub)
     dt_cfl = 1.0_8 / inv_dt
 
-    if (trim(solver%typeCFL) == 'Exact' .and. prob%withExact == 1) then
-      dt_out = solver%CFL * (dt_cfl)**(real(mesh%n_sub, 8) / 3.0_8)
-    else
-      dt_out = solver%CFL * dt_cfl
-    end if
+    select case (trim(solver%typeCFL))
+    case ('smooth', 'Smooth', 'Exact', 'exact')
+      ! Smooth case (Paper Eq. 51): dt_max = CFL * (dt_cfl)**((m+1)/3)
+      dt_max = solver%CFL * (dt_cfl)**(real(mesh%n_sub, 8) / 3.0_8)
+    case default
+      ! Discontinuous case (Paper Eq. 52): dt_max = CFL * dt_cfl
+      dt_max = solver%CFL * dt_cfl
+    end select
 
-    ! Clip dt if saving by frame interval to hit next frame time exactly
-    if (trim(solver%saveMode) == 'FPS' .and. solver%enableOutput) then
-      if (solver%nextFrameTime > solver%t + 1.0e-14_8 .and. &
-          solver%t + dt_out > solver%nextFrameTime) then
-        dt_out = solver%nextFrameTime - solver%t
-      end if
-    end if
-
-    if (solver%t + dt_out > solver%t_final) then
-      dt_out = solver%t_final - solver%t
-    end if
+    solver%nt = max(1, ceiling(solver%t_final / dt_max))
+    dt_out    = solver%t_final / real(solver%nt, 8)
     solver%dt = dt_out
+
   end subroutine computeTimeStep
 
   ! -------------------------------------------------------------------
@@ -280,8 +307,8 @@ contains
 
     integer :: num_faces, num_cells, num_sub, n1D_sub, num_quad
     integer :: f, c, i, j, Cell_Minus_ID, Cell_Plus_ID
-    real(8) :: nx, ny, dxi_dx, deta_dy, J_k
-    real(8), allocatable :: edge_flux_integral(:,:), vol_flux_integral(:,:)
+    real(8) :: nx, ny, J_k
+    real(8) :: vol_flux_local(mesh%n_sub * mesh%n_sub)
     real(8) :: W_1D_Y(mesh%n_quad), W_1D_X(mesh%n_quad)
     real(8) :: W_2D(mesh%n_quad, mesh%n_quad)
     real(8) :: U_Minus_mat(mesh%n_sub, mesh%n_sub), U_Plus_mat(mesh%n_sub, mesh%n_sub)
@@ -302,12 +329,8 @@ contains
     num_sub   = n1D_sub * n1D_sub
     num_quad  = mesh%n_quad
 
-    allocate(edge_flux_integral(num_sub, num_cells))
-    allocate(vol_flux_integral(num_sub, num_cells))
-
-    dUdt               = 0.0_8
-    edge_flux_integral = 0.0_8
-    vol_flux_integral  = 0.0_8
+    dUdt                      = 0.0_8
+    solver%edge_flux_integral = 0.0_8
 
     W_1D_Y = mesh%wq * mesh%dy_sub
     W_1D_X = mesh%wq * mesh%dx_sub
@@ -356,7 +379,7 @@ contains
               Flux_mat_L(i, j) = mesh%H_bound_R(i) * Flux_Y_proj(j)
             end do
           end do
-          edge_flux_integral(:, Cell_Minus_ID) = edge_flux_integral(:, Cell_Minus_ID) + &
+          solver%edge_flux_integral(:, Cell_Minus_ID) = solver%edge_flux_integral(:, Cell_Minus_ID) + &
                                                  reshape(Flux_mat_L, [num_sub])
         end if
 
@@ -366,7 +389,7 @@ contains
               Flux_mat_R(i, j) = mesh%H_bound_L(i) * Flux_Y_proj(j)
             end do
           end do
-          edge_flux_integral(:, Cell_Plus_ID) = edge_flux_integral(:, Cell_Plus_ID) - &
+          solver%edge_flux_integral(:, Cell_Plus_ID) = solver%edge_flux_integral(:, Cell_Plus_ID) - &
                                                 reshape(Flux_mat_R, [num_sub])
         end if
 
@@ -374,18 +397,18 @@ contains
         ! Horizontal face (flux in +Y direction)
         if (Cell_Minus_ID == 0) then
           U_Plus_mat   = reshape(U_state(:, Cell_Plus_ID), [n1D_sub, n1D_sub])
-          U_Minus_edge = matmul(transpose(mesh%H_quad), matmul(U_Plus_mat, mesh%H_bound_L))
+          U_Minus_edge = matmul(mesh%H_quad_T, matmul(U_Plus_mat, mesh%H_bound_L))
         else
           U_Minus_mat  = reshape(U_state(:, Cell_Minus_ID), [n1D_sub, n1D_sub])
-          U_Minus_edge = matmul(transpose(mesh%H_quad), matmul(U_Minus_mat, mesh%H_bound_R))
+          U_Minus_edge = matmul(mesh%H_quad_T, matmul(U_Minus_mat, mesh%H_bound_R))
         end if
 
         if (Cell_Plus_ID == 0) then
           U_Minus_mat = reshape(U_state(:, Cell_Minus_ID), [n1D_sub, n1D_sub])
-          U_Plus_edge = matmul(transpose(mesh%H_quad), matmul(U_Minus_mat, mesh%H_bound_R))
+          U_Plus_edge = matmul(mesh%H_quad_T, matmul(U_Minus_mat, mesh%H_bound_R))
         else
           U_Plus_mat  = reshape(U_state(:, Cell_Plus_ID), [n1D_sub, n1D_sub])
-          U_Plus_edge = matmul(transpose(mesh%H_quad), matmul(U_Plus_mat, mesh%H_bound_L))
+          U_Plus_edge = matmul(mesh%H_quad_T, matmul(U_Plus_mat, mesh%H_bound_L))
         end if
 
         ! Global Lax-Friedrichs Numerical Flux Eq. (11)
@@ -401,7 +424,7 @@ contains
               Flux_mat_B(i, j) = Flux_X_proj(i) * mesh%H_bound_R(j)
             end do
           end do
-          edge_flux_integral(:, Cell_Minus_ID) = edge_flux_integral(:, Cell_Minus_ID) + &
+          solver%edge_flux_integral(:, Cell_Minus_ID) = solver%edge_flux_integral(:, Cell_Minus_ID) + &
                                                  reshape(Flux_mat_B, [num_sub])
         end if
 
@@ -411,16 +434,14 @@ contains
               Flux_mat_T(i, j) = Flux_X_proj(i) * mesh%H_bound_L(j)
             end do
           end do
-          edge_flux_integral(:, Cell_Plus_ID) = edge_flux_integral(:, Cell_Plus_ID) - &
+          solver%edge_flux_integral(:, Cell_Plus_ID) = solver%edge_flux_integral(:, Cell_Plus_ID) - &
                                                 reshape(Flux_mat_T, [num_sub])
         end if
       end if
     end do
 
     ! 2. Loop over all cells (volume integrals & final RHS, Eqs. 23-27)
-    dxi_dx  = 1.0_8 / mesh%dx_sub
-    deta_dy = 1.0_8 / mesh%dy_sub
-    J_k     = mesh%dx_sub * mesh%dy_sub
+    J_k = mesh%dx_sub * mesh%dy_sub
 
     do j = 1, num_quad
       do i = 1, num_quad
@@ -431,21 +452,20 @@ contains
     do c = 1, num_cells
       U_mat = reshape(U_state(:, c), [n1D_sub, n1D_sub])
 
-      U_q  = matmul(transpose(mesh%H_quad), matmul(U_mat, mesh%H_quad))
+      U_q  = matmul(mesh%H_quad_T, matmul(U_mat, mesh%H_quad))
       F_qw = analyticalFluxX(prob%pde, U_q) * W_2D
       G_qw = analyticalFluxY(prob%pde, U_q) * W_2D
 
-      VolX_mat = matmul(mesh%dH_quad, matmul(F_qw, transpose(mesh%H_quad)))  * (dxi_dx  * J_k)
-      VolY_mat = matmul(mesh%H_quad,  matmul(G_qw, transpose(mesh%dH_quad))) * (deta_dy * J_k)
+      VolX_mat = matmul(mesh%dH_quad, matmul(F_qw, mesh%H_quad_T))  * mesh%dy_sub
+      VolY_mat = matmul(mesh%H_quad,  matmul(G_qw, mesh%dH_quad_T)) * mesh%dx_sub
 
-      vol_flux_integral(:, c) = reshape(VolX_mat + VolY_mat, [num_sub])
+      vol_flux_local = reshape(VolX_mat + VolY_mat, [num_sub])
 
-      total_spatial_flux = vol_flux_integral(:, c) - edge_flux_integral(:, c)
+      total_spatial_flux = vol_flux_local - solver%edge_flux_integral(:, c)
       dUdt(:, c)         = matmul(mesh%S_inv_2D, total_spatial_flux) / J_k
     end do
 
     solver%rhs = dUdt
-    deallocate(edge_flux_integral, vol_flux_integral)
   end subroutine computeRHS
 
   ! -------------------------------------------------------------------
@@ -460,8 +480,8 @@ contains
 
     integer :: Nx, Ny, num_sub, stencil_size, left_nbr, right_nbr
     integer :: i, j, k, cID, idx_X, idx_Y
-    integer, allocatable :: offsets(:)
-    real(8), allocatable :: U_macro_avg(:), stencil_X(:), stencil_Y(:)
+    integer :: offsets(6)
+    real(8) :: stencil_X(6), stencil_Y(6)
     real(8) :: avg_C, internal_diff, neighbor_diff_X, neighbor_diff_Y, threshold
     logical :: isTrouble
 
@@ -473,23 +493,23 @@ contains
     num_sub      = size(U_state, 1)
     stencil_size = solver%we%sizeBigStencil
 
-    allocate(offsets(stencil_size))
-    allocate(stencil_X(stencil_size), stencil_Y(stencil_size))
-    allocate(U_macro_avg(mesh%numCells))
+    offsets   = 0
+    stencil_X = 0.0_8
+    stencil_Y = 0.0_8
 
     if (stencil_size == 5) then
-      offsets   = [-2, -1, 0, 1, 2]
-      left_nbr  = 2
-      right_nbr = 4
+      offsets(1:5) = [-2, -1, 0, 1, 2]
+      left_nbr     = 2
+      right_nbr    = 4
     else
-      offsets   = [-2, -1, 0, 1, 2, 3]
-      left_nbr  = 2
-      right_nbr = 4
+      offsets(1:6) = [-2, -1, 0, 1, 2, 3]
+      left_nbr     = 2
+      right_nbr    = 4
     end if
 
     ! 1. Calculate Macro-Cell Averages
     do cID = 1, mesh%numCells
-      U_macro_avg(cID) = sum(U_state(:, cID)) / real(num_sub, 8)
+      solver%U_macro_avg(cID) = sum(U_state(:, cID)) / real(num_sub, 8)
     end do
 
     solver%isTroubled = 0
@@ -499,15 +519,15 @@ contains
     do j = 1, Ny
       do i = 1, Nx
         cID   = i + (j - 1) * Nx
-        avg_C = U_macro_avg(cID)
+        avg_C = solver%U_macro_avg(cID)
 
         ! A. Fetch Stencil (Periodic Wrapping)
         do k = 1, stencil_size
           idx_X        = modulo(i + offsets(k) - 1, Nx) + 1
-          stencil_X(k) = U_macro_avg(idx_X + (j - 1) * Nx)
+          stencil_X(k) = solver%U_macro_avg(idx_X + (j - 1) * Nx)
 
           idx_Y        = modulo(j + offsets(k) - 1, Ny) + 1
-          stencil_Y(k) = U_macro_avg(i + (idx_Y - 1) * Nx)
+          stencil_Y(k) = solver%U_macro_avg(i + (idx_Y - 1) * Nx)
         end do
 
         ! B. Troubled-Cell Indicator (TCI)
@@ -534,7 +554,6 @@ contains
     end do
 
     solver%totalTroubled = sum(solver%isTroubled)
-    deallocate(offsets, stencil_X, stencil_Y, U_macro_avg)
   end subroutine applyWENOLimiter
 
   ! -------------------------------------------------------------------
@@ -547,7 +566,7 @@ contains
     type(Prob2D_t),   intent(in)    :: prob
     type(Mesh2D_t),   intent(inout) :: mesh
 
-    integer :: num_sub, num_cells
+    integer :: num_sub, num_cells, step_idx
     real(8) :: dt_step
     real(8), allocatable :: U_curr(:,:), U1(:,:), U2(:,:), U_new(:,:)
     real(8), allocatable :: L1(:,:), L2(:,:), L3(:,:)
@@ -587,7 +606,7 @@ contains
       end if
     end if
 
-    ! Compute initial dt preview
+    ! Compute equal time step dt and total steps nt (Paper Eqs. 51-52)
     call computeTimeStep(solver, prob, mesh, dt_step)
 
     ! Write initial snapshot at t = 0
@@ -608,11 +627,8 @@ contains
       end if
     end if
 
-    do while (solver%t < solver%t_final - 1.0e-14_8)
-      ! 1. Compute time step dt (Eqs. 51-52)
-      call computeTimeStep(solver, prob, mesh, dt_step)
-
-      ! 2. SSP-RK3 Stages (Eq. 28)
+    do step_idx = 1, solver%nt
+      ! 1. SSP-RK3 Stages (Eq. 28) with fixed equal step dt_step
       ! --- Stage 1 ---
       call computeRHS(solver, U_curr, prob, mesh, L1)
       U1 = U_curr + dt_step * L1
@@ -638,44 +654,47 @@ contains
         U_curr = U_new
       end if
 
-      ! 3. Update global state, time, and step counter
+      ! 2. Update global state, time, and step counter
       solver%U          = U_curr
-      solver%t          = solver%t + dt_step
-      solver%step_count = solver%step_count + 1
+      solver%step_count = step_idx
+      if (step_idx == solver%nt) then
+        solver%t = solver%t_final
+      else
+        solver%t = real(step_idx, 8) * dt_step
+      end if
 
-      ! 4. At-The-Moment Checkpoint: Overwrite sol_current at EACH time step
+      ! 3. At-The-Moment Checkpoint: Overwrite sol_current at EACH time step
       if (solver%enableOutput .and. solver%saveCurrent) then
         call writeCurrentState(solver, mesh)
       end if
 
-      ! 5. Write frame snapshot or step snapshot
+      ! 4. Write frame/step snapshot and log every step to monitor.txt
       if (solver%enableOutput) then
         if (trim(solver%saveMode) == 'FPS') then
-          if (solver%t >= solver%nextFrameTime - 1.0e-12_8 .or. &
-              abs(solver%t - solver%t_final) <= 1.0e-12_8) then
+          if (solver%t >= solver%nextFrameTime - 1.0e-12_8 .or. step_idx == solver%nt) then
             call writeStepSolution(solver, mesh, solver%frameCount, solver%t, isFrame=.true.)
             solver%frameCount    = solver%frameCount + 1
             solver%nextFrameTime = min(solver%t_final, solver%nextFrameTime + solver%frameInterval)
+          else
+            call writeMonitorRow(solver, mesh, 'none')
           end if
         else
-          if (solver%saveEvery > 0) then
-            if (mod(solver%step_count, solver%saveEvery) == 0 .or. &
-                abs(solver%t - solver%t_final) <= 1.0e-12_8) then
-              call writeStepSolution(solver, mesh, solver%step_count, solver%t, isFrame=.false.)
-            end if
+          if (solver%saveEvery > 0 .and. &
+              (mod(solver%step_count, solver%saveEvery) == 0 .or. step_idx == solver%nt)) then
+            call writeStepSolution(solver, mesh, solver%step_count, solver%t, isFrame=.false.)
+          else
+            call writeMonitorRow(solver, mesh, 'none')
           end if
         end if
       end if
 
-      ! 6. Print progress to terminal
-      if (mod(solver%step_count, 10) == 0 .or. abs(solver%t - solver%t_final) <= 1.0e-12_8) then
+      ! 5. Print progress to terminal
+      if (mod(solver%step_count, 10) == 0 .or. step_idx == solver%nt) then
         write(*,'(A,F10.4,A,F10.4,A,I0,A,I0,A)') &
           '  Time: ', solver%t, ' / ', solver%t_final, &
           ' (Step: ', solver%step_count, ', Troubled: ', solver%totalTroubled, ')'
       end if
     end do
-
-    solver%nt = solver%step_count
 
     write(*,'(A,I0,A)') 'Simulation Complete! Total steps: ', solver%nt, '.'
     deallocate(U_curr, U1, U2, U_new, L1, L2, L3)
@@ -860,13 +879,36 @@ contains
     ! 2. Open monitor.txt for live per-step logging
     monitorFile = trim(solver%outputDir) // '/monitor.txt'
     open(newunit=solver%monitorUnit, file=trim(monitorFile), status='replace', action='write')
-    write(solver%monitorUnit, '(A,A,A,I0,A,I0,A,I0,A,A,A,F6.3)') &
+    write(solver%monitorUnit, '(A,A,A,I0,A,I0,A,I0,A,ES12.5,A,ES12.5,A,A,A,A,A,F6.3,A,I0)') &
       '# Problem: ', trim(prob%typeProb), ' | Nx=', mesh%Nx, ' Ny=', mesh%Ny, &
-      ' m=', mesh%m_degree, ' | WENO=', trim(solver%typeWENO), ' | CFL=', solver%CFL
+      ' m=', mesh%m_degree, ' | dx=', mesh%dx, ' dy=', mesh%dy, &
+      ' | WENO=', trim(solver%typeWENO), ' | CFL_type=', trim(solver%typeCFL), &
+      ' CFL=', solver%CFL, ' | TotalSteps=', solver%nt
     write(solver%monitorUnit, '(A)') &
-      '# Step  Time                    dt                      TroubledCells  TotalCells  Troubled(%)             SnapshotFile'
+      '# Step    dt                      TroubledCells  TotalCells  Troubled(%)             SnapshotFile'
     flush(solver%monitorUnit)
   end subroutine initOutputDirectory
+
+  ! -------------------------------------------------------------------
+  ! Append a single status row to monitor.txt
+  ! -------------------------------------------------------------------
+  subroutine writeMonitorRow(solver, mesh, snap_name)
+    type(Solver2D_t), intent(in) :: solver
+    type(Mesh2D_t),   intent(in) :: mesh
+    character(*),     intent(in) :: snap_name
+
+    real(8) :: troubled_pct
+
+    if (solver%monitorUnit /= 0) then
+      troubled_pct = 100.0_8 * real(solver%totalTroubled, 8) / real(mesh%numCells, 8)
+      write(solver%monitorUnit, '(I6,2X,ES22.15,2X,I13,2X,I10,2X,ES22.15,2X,A)') &
+        solver%step_count, solver%dt, solver%totalTroubled, mesh%numCells, troubled_pct, trim(snap_name)
+      if (trim(snap_name) /= 'none' .or. mod(solver%step_count, 100) == 0 .or. &
+          solver%step_count == solver%nt) then
+        flush(solver%monitorUnit)
+      end if
+    end if
+  end subroutine writeMonitorRow
 
   ! -------------------------------------------------------------------
   ! Write Snapshot (Frame or Step Mode)
@@ -882,7 +924,6 @@ contains
     character(64)  :: stepFileShort
     character(256) :: stepFileFull
     integer        :: fid, c, num_sub2
-    real(8)        :: troubled_pct
     logical        :: useFrame
 
     num_sub2 = mesh%n_sub * mesh%n_sub
@@ -930,13 +971,7 @@ contains
     end if
 
     ! Update monitor.txt
-    if (solver%monitorUnit /= 0) then
-      troubled_pct = 100.0_8 * real(solver%totalTroubled, 8) / real(mesh%numCells, 8)
-      write(solver%monitorUnit, '(I6,2X,ES22.15,2X,ES22.15,2X,I13,2X,I10,2X,ES22.15,2X,A)') &
-        solver%step_count, current_time, solver%dt, solver%totalTroubled, mesh%numCells, &
-        troubled_pct, trim(stepFileShort)
-      flush(solver%monitorUnit)
-    end if
+    call writeMonitorRow(solver, mesh, trim(stepFileShort))
   end subroutine writeStepSolution
 
   ! -------------------------------------------------------------------
@@ -982,6 +1017,8 @@ contains
     write(fid, '(A,I0)')      'step: ', solver%step_count
     write(fid, '(A,ES22.15)') 'time: ', solver%t
     write(fid, '(A,ES22.15)') 'dt: ', solver%dt
+    write(fid, '(A,ES22.15)') 'dx: ', mesh%dx
+    write(fid, '(A,ES22.15)') 'dy: ', mesh%dy
     write(fid, '(A,I0)')      'troubled_cells: ', solver%totalTroubled
     write(fid, '(A,I0)')      'total_cells: ', mesh%numCells
     write(fid, '(A,A)')       'file: ', trim(curFile)
@@ -1041,9 +1078,11 @@ contains
       close(solver%monitorUnit)
       solver%monitorUnit = 0
     end if
-    if (allocated(solver%U))          deallocate(solver%U)
-    if (allocated(solver%rhs))        deallocate(solver%rhs)
-    if (allocated(solver%isTroubled)) deallocate(solver%isTroubled)
+    if (allocated(solver%U))                  deallocate(solver%U)
+    if (allocated(solver%rhs))                deallocate(solver%rhs)
+    if (allocated(solver%isTroubled))         deallocate(solver%isTroubled)
+    if (allocated(solver%edge_flux_integral)) deallocate(solver%edge_flux_integral)
+    if (allocated(solver%U_macro_avg))        deallocate(solver%U_macro_avg)
   end subroutine free_Solver2D
 
 end module Solver2D

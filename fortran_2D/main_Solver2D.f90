@@ -15,9 +15,22 @@ program main_Solver2D
   integer       :: Nx, Ny, m_degree, save_every
   real(8)       :: CFL, t_start_cpu, t_end_cpu
   character(64) :: probName
-  character(16) :: typeTime, typeNumFlux, typeWENO, outputFormat, save_mode
+  character(16) :: typeTime, typeNumFlux, typeWENO, typeCFL, outputFormat, save_mode
   real(8)       :: save_fps, frame_interval
   logical       :: enable_output, save_current
+
+  ! -----------------------------------------------------------------
+  ! CFL Configuration (Paper Eqs. 51-52)
+  ! Options for typeCFL: 'smooth' (Eq. 51, dt ~ h^((m+1)/3)) or 'discontinuous' (Eq. 52, dt ~ h)
+  ! Valid range: 0.0 <= CFL <= 0.5
+  ! -----------------------------------------------------------------
+  character(16), parameter :: typeCFL_CONFIG = 'smooth'
+  ! character(16), parameter :: typeCFL_CONFIG = 'discontinuous'
+  real(8),       parameter :: CFL_CONFIG     = 0.5_8
+
+  ! Compile-stage validation: triggers compile error if CFL < 0.0 or CFL > 0.5
+  integer, parameter :: CFL_MUST_BE_BETWEEN_0_AND_0_5 = &
+                        1 / merge(1, 0, CFL_CONFIG >= 0.0_8 .and. CFL_CONFIG <= 0.5_8)
 
 
   integer, allocatable :: grid_array(:)
@@ -27,15 +40,17 @@ program main_Solver2D
   ! -----------------------------------------------------------------
   ! 1. Simulation Parameters (Matches test_main.m)
   ! -----------------------------------------------------------------
-  probName = 'Scalar_Linear_Advection_Smooth'
-  ! probName = 'Scalar_Linear_Advection_Smooth_2'
+  ! probName = 'Scalar_Linear_Advection_Smooth'
+  probName = 'Scalar_Linear_Advection_Smooth_2'
   ! probName = 'Scalar_Linear_Advection_WavePackage'
   ! probName = 'Scalar_Linear_Advection_Shock_Diagonal'
   ! probName = 'Scalar_Linear_Advection_Quadrant'
   ! probName = 'Scalar_Inviscid_Burgers'
 
-  grid_array  = [10, 20, 40, 80]
-  m_array     = [4]
+  grid_array  = [10,20,40,80,160]
+  ! grid_array  = [10,20,40,80]
+  m_array     = [2, 3]
+  
   do curr_m = lbound(m_array, 1), ubound(m_array, 1)  
     do curr_grid = lbound(grid_array, 1), ubound(grid_array, 1)
       m_degree = m_array(curr_m)
@@ -52,11 +67,12 @@ program main_Solver2D
       ! m_degree = 4
       call init_Mesh2D(mesh, Nx, Ny, m_degree, prob)
 
-      CFL         = 0.0_8       ! 0.0 to trigger exact CFL
+      typeCFL     = typeCFL_CONFIG
+      CFL         = CFL_CONFIG
       typeTime    = 'RK3'
       typeNumFlux = 'LxF'
       ! Options: 'WENO6theta', 'WENO5z', 'WENO6z', 'WENO6cz', 'none'
-      typeWENO    = 'WENO6z'
+      typeWENO    = 'WENO6theta'
 
       ! -----------------------------------------------------------------
       ! 2. Output Settings (Frame Interval / FPS & At-The-Moment Checkpoint)
@@ -68,7 +84,7 @@ program main_Solver2D
       save_fps       = 50.0_8      ! When save_mode='FPS': frames per unit simulation time (dt_frame = 1.0 / save_fps)
       frame_interval = 0.0_8       ! If > 0, overrides save_fps with explicit dt_frame (e.g. 0.05)
       save_every     = 0           ! When save_mode='STEP': snapshot every N global steps
-      save_current   = .true.      ! Overwrite sol_current at EACH time step (checkpoint if halted)
+      save_current   = .false.      ! Overwrite sol_current at EACH time step (checkpoint if halted)
 
       ! -----------------------------------------------------------------
       ! 3. Initialize Solver and Evaluate Initial Conditions
@@ -77,7 +93,7 @@ program main_Solver2D
 
       call init_Solver2D(solver, prob, mesh, typeTime, typeNumFlux, typeWENO, &
                          CFL, save_every, enable_output, outputFormat, &
-                         save_mode, save_fps, frame_interval, save_current)
+                         save_mode, save_fps, frame_interval, save_current, typeCFL)
       call setIC(solver, prob, mesh)
 
       ! -----------------------------------------------------------------
